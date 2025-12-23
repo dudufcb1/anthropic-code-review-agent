@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from typing import Any
 
-from claude_agent_sdk import ClaudeAgentOptions, query, ResultMessage
+from claude_agent_sdk import ClaudeAgentOptions, query, ResultMessage, AssistantMessage, TextBlock
 
 from .config import Settings
 from .rules import build_system_prompt
@@ -127,47 +127,153 @@ class ReviewerAgent:
 - If there's a justification comment that makes sense, ACCEPT it - don't be pedantic
 - Focus on real vulnerabilities, not style preferences
 
-## OUTPUT FORMAT (STRICT)
+## OUTPUT FORMAT
 
-If approved (NO issues in ANY file):
+Your final response MUST start with one of these two formats. Be BRIEF but complete - your entire response should fit in ~2000 chars so nothing gets truncated.
+
+**If approved** (NO blocking issues):
+```
 DECISION: APPROVED
-REASON: <1-2 sentences summarizing what was reviewed>
+SUMMARY: <Brief summary of what was reviewed and why it's safe. 2-3 sentences max.>
+```
 
-If rejected (found ANY issue):
+**If rejected** (found blocking issue):
+```
 DECISION: REJECTED
 CATEGORY: <security|types|tests|code_smell|style>
 FILE: <file path>
-LINE: <line number>
-REASON: <Concise explanation: what's wrong, why it's dangerous, how to fix. Max 500 chars.>
+LINE: <line number or range>
+ISSUE: <What's wrong - 1 sentence>
+WHY: <Why it's dangerous - 1 sentence>
+FIX: <How to fix it - 1 sentence>
+```
+
+You may add brief notes after the structured block, but keep it SHORT. Long responses get truncated and your insights will be lost.
 """
 
         response_text = ""
+        all_assistant_texts: list[str] = []
+        result_subtype = ""
 
         try:
             # Use timeout from settings
             async with asyncio.timeout(self.settings.timeout):
                 async for message in query(prompt=prompt, options=options):
-                    # Only get the final result
+                    # Collect ALL text from AssistantMessages
+                    if isinstance(message, AssistantMessage):
+                        for block in message.content:
+                            if isinstance(block, TextBlock) and block.text:
+                                all_assistant_texts.append(block.text)
+
+                    # Capture ResultMessage
                     if isinstance(message, ResultMessage):
-                        response_text = message.result or ""
-                        logger.info(f"Got ResultMessage: {response_text[:200]}...")
+                        result_subtype = getattr(message, 'subtype', '')
+                        if message.result:
+                            response_text = message.result
+                            logger.info(f"Got ResultMessage: {response_text[:200]}... (subtype={result_subtype})")
+
+            # Check if we hit max turns
+            if result_subtype == 'error_max_turns':
+                logger.warning(f"Agent hit max_turns limit ({self.settings.max_iterations}). Consider increasing max_iterations.")
+
+            # Strategy: prefer ResultMessage.result, but search all AssistantMessages for decision
+            if response_text and "DECISION:" in response_text.upper():
+                logger.info("Found decision in ResultMessage.result")
+            elif all_assistant_texts:
+                # Search all assistant messages for a decision
+                for i, text in enumerate(reversed(all_assistant_texts)):
+                    if "DECISION:" in text.upper():
+                        response_text = text
+                        logger.info(f"Found decision in AssistantMessage #{len(all_assistant_texts) - i - 1}")
                         break
+                else:
+                    # No decision found, use last assistant text
+                    response_text = all_assistant_texts[-1]
+                    logger.info(f"Using last AssistantMessage as fallback: {response_text[:200]}...")
 
             logger.debug(f"Full response: {response_text[:1000]}...")
 
+            # If still empty, try direct Anthropic SDK as fallback
             if not response_text.strip():
-                logger.error("Empty response from agent")
-                return "approved", "Review skipped: empty response from agent"
+                logger.warning("Agent SDK returned empty, trying direct Anthropic SDK fallback...")
+                response_text = await self._fallback_review()
+
+            if not response_text.strip():
+                logger.error("Both Agent SDK and fallback returned empty")
+                return "rejected", "Review failed: could not get response from reviewer. Please retry."
 
             # Parse the decision from response
             return self._parse_decision(response_text)
 
         except asyncio.TimeoutError:
             logger.error(f"Review timed out after {self.settings.timeout}s")
-            return "approved", f"Review skipped: timed out after {self.settings.timeout}s"
+            return "rejected", f"Review failed: timed out after {self.settings.timeout}s. Please retry."
         except Exception as e:
             logger.exception(f"Review failed: {e}")
-            return "approved", f"Review skipped due to error: {e}"
+            return "rejected", f"Review failed due to error: {e}. Please retry."
+
+    async def _fallback_review(self) -> str:
+        """Fallback review using direct Anthropic SDK when Agent SDK fails."""
+        import subprocess
+
+        try:
+            from anthropic import Anthropic
+
+            # Get git diff
+            diff_result = subprocess.run(
+                ["git", "diff", "HEAD"],
+                capture_output=True, text=True, cwd=self.cwd, timeout=30
+            )
+            diff = diff_result.stdout[:8000] if diff_result.stdout else ""
+
+            if not diff:
+                diff_result = subprocess.run(
+                    ["git", "diff"],
+                    capture_output=True, text=True, cwd=self.cwd, timeout=30
+                )
+                diff = diff_result.stdout[:8000] if diff_result.stdout else ""
+
+            if not diff:
+                return "DECISION: APPROVED\nREASON: No changes detected in diff."
+
+            # Use direct Anthropic SDK
+            client = Anthropic(
+                api_key=self.settings.api_key,
+                base_url=self.settings.proxy_url,
+            )
+
+            prompt = f"""Review this git diff for security issues and code smells.
+
+```diff
+{diff}
+```
+
+Check for: SQL injection, XSS, command injection, hardcoded secrets, eval(), path traversal.
+
+If issues found:
+DECISION: REJECTED
+CATEGORY: security
+FILE: <path>
+LINE: <number>
+REASON: <brief explanation>
+
+If no issues:
+DECISION: APPROVED
+REASON: <what was reviewed>"""
+
+            response = client.messages.create(
+                model=self.settings.model,
+                max_tokens=500,
+                messages=[{"role": "user", "content": prompt}]
+            )
+
+            result = response.content[0].text
+            logger.info(f"Fallback review result: {result[:200]}...")
+            return result
+
+        except Exception as e:
+            logger.error(f"Fallback review failed: {e}")
+            return ""
 
     def _parse_decision(self, response: str) -> tuple[str, str | None]:
         """Parse decision from agent response."""

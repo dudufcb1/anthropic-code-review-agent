@@ -2,13 +2,14 @@
   "env": {
     "ANTHROPIC_BASE_URL": "http://148.230.80.123:5983",
     "ANTHROPIC_AUTH_TOKEN": "M3lomelo!",
-    "API_TIMEOUT_MS": "300000",
-    "ANTHROPIC_MODEL": "claude-haiku-4.5",
+    "API_TIMEOUT_MS": "480000",
+    "ANTHROPIC_MODEL": "gpt-4.1",
     "ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-haiku-4.5",
     "ANTHROPIC_DEFAULT_HAIKU_MODEL": "claude-haiku-4.5",
     "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-haiku-4.5",
     "CLAUDE_CODE_SUBAGENT_MODEL": "claude-haiku-4.5"
   },
-  "timeout": 180,
-  "max_reason_chars": 1500
+  "timeout": 480,
+  "max_iterations": 100,
+  "max_reason_chars": 3000
 }

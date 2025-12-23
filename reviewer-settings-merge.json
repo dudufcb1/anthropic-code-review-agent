@@ -10,5 +10,6 @@
     "CLAUDE_CODE_SUBAGENT_MODEL": "gpt-5.1-mini"
   },
   "timeout": 600,
+  "max_iterations": 100,
   "max_reason_chars": 4000
 }
