@@ -1,0 +1,9 @@
+{
+  "proxy_url": "http://localhost:4141",
+  "api_key": "M3lomelo!",
+  "model": "gpt-4.1",
+  "temperature": 0.3,
+  "max_tokens": 4096,
+  "max_iterations": 10,
+  "bash_timeout": 30
+}
