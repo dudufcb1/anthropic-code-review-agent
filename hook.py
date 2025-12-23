@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """
 Hook entry point for Claude Code PreToolUse.
-Intercepts git commit commands and runs the reviewer agent.
+Intercepts git commit/merge commands and runs the reviewer agent.
 """
 
 import json
 import logging
 import re
 import sys
+import warnings
 from pathlib import Path
+
+# Suppress asyncio subprocess cleanup warnings
+warnings.filterwarnings("ignore", message=".*Event loop is closed.*")
 
 from sdk_reviewer.agent import ReviewerAgent, load_claude_md
 from sdk_reviewer.config import Settings, get_default_config_path
@@ -16,13 +20,34 @@ from sdk_reviewer.config import Settings, get_default_config_path
 # Configure logging
 LOG_FILE = Path.home() / ".claude-guardian" / "sdk-reviewer.log"
 logging.basicConfig(
-    level=logging.INFO,
-    format="[%(asctime)s] %(levelname)s: %(message)s",
+    level=logging.DEBUG,  # Changed to DEBUG for more detail
+    format="[%(asctime)s] %(levelname)s %(name)s: %(message)s",
     handlers=[
         logging.FileHandler(LOG_FILE, mode="a"),
     ],
 )
 logger = logging.getLogger(__name__)
+
+
+def detect_git_operation(command: str) -> str | None:
+    """Detect git operation type from command."""
+    if re.search(r"git\s+merge", command):
+        return "merge"
+    elif re.search(r"git\s+commit", command):
+        return "commit"
+    return None
+
+
+def get_settings_for_operation(operation: str) -> Path:
+    """Get the appropriate settings file for the git operation."""
+    sdk_reviewer_dir = Path(__file__).parent
+
+    if operation == "merge":
+        # Use gpt-5.1-mini for merges (more thorough)
+        return sdk_reviewer_dir / "reviewer-settings-merge.json"
+    else:
+        # Use haiku for commits (faster)
+        return sdk_reviewer_dir / "reviewer-settings-commit.json"
 
 
 def main() -> int:
@@ -45,25 +70,34 @@ def main() -> int:
     logger.info(f"CWD: {cwd}")
     logger.info(f"Command: {command[:100]}...")
 
-    # Only intercept git commit commands
-    if not re.search(r"git\s+commit", command):
-        logger.info("Not a git commit, skipping")
+    # Detect git operation
+    operation = detect_git_operation(command)
+    if not operation:
+        logger.info("Not a git commit/merge, skipping")
         return 0
+
+    logger.info(f"Git operation: {operation}")
 
     # Skip if --no-verify flag is present (user explicitly bypassing)
     if "--no-verify" in command:
         logger.warning("--no-verify flag detected, skipping review")
         return 0
 
-    # Load settings
-    config_path = get_default_config_path()
-    settings = Settings.from_file(config_path)
+    # Load settings based on operation type
+    settings_path = get_settings_for_operation(operation)
+    settings = Settings.from_file(settings_path)
+    logger.info(f"Using settings: {settings_path.name}")
     logger.info(f"Using model: {settings.model}")
 
-    # Load CLAUDE.md if present
-    claude_md = load_claude_md(cwd) if cwd else None
+    # Load CLAUDE.md from the sdk-reviewer project (not the target project)
+    # This contains our review rules and best practices
+    sdk_reviewer_dir = Path(__file__).parent
+    claude_md = load_claude_md(str(sdk_reviewer_dir))
     if claude_md:
-        logger.info("CLAUDE.md loaded")
+        logger.info(f"CLAUDE.md loaded from sdk-reviewer ({len(claude_md)} chars)")
+        logger.debug(f"CLAUDE.md preview: {claude_md[:500]}...")
+    else:
+        logger.warning("No CLAUDE.md found in sdk-reviewer project!")
 
     # Run the reviewer
     try:
@@ -71,6 +105,7 @@ def main() -> int:
             cwd=cwd,
             settings=settings,
             claude_md_content=claude_md,
+            operation=operation,  # Pass operation type to agent
         )
         decision, reason = agent.review()
 

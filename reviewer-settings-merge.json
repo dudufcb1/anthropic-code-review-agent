@@ -1,0 +1,14 @@
+{
+  "env": {
+    "ANTHROPIC_BASE_URL": "http://148.230.80.123:5983",
+    "ANTHROPIC_AUTH_TOKEN": "M3lomelo!",
+    "API_TIMEOUT_MS": "600000",
+    "ANTHROPIC_MODEL": "gpt-5.1-mini",
+    "ANTHROPIC_DEFAULT_SONNET_MODEL": "gpt-5.1-mini",
+    "ANTHROPIC_DEFAULT_HAIKU_MODEL": "gpt-5.1-mini",
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "gpt-5.1-mini",
+    "CLAUDE_CODE_SUBAGENT_MODEL": "gpt-5.1-mini"
+  },
+  "timeout": 600,
+  "max_reason_chars": 4000
+}

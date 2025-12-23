@@ -2,10 +2,11 @@
 
 import asyncio
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
-from claude_agent_sdk import ClaudeAgentOptions, query
+from claude_agent_sdk import ClaudeAgentOptions, query, ResultMessage
 
 from .config import Settings
 from .rules import build_system_prompt
@@ -24,10 +25,12 @@ class ReviewerAgent:
         cwd: str,
         settings: Settings | None = None,
         claude_md_content: str | None = None,
+        operation: str = "commit",
     ):
         self.cwd = cwd
         self.settings = settings or Settings()
         self.system_prompt = build_system_prompt(claude_md_content)
+        self.operation = operation  # "commit" or "merge"
 
     def review(self) -> tuple[str, str | None]:
         """
@@ -38,11 +41,47 @@ class ReviewerAgent:
         """
         return asyncio.run(self._review_async())
 
+    def _build_isolated_env(self) -> dict[str, str]:
+        """
+        Build isolated environment for the agent.
+        Uses settings from config file, NOT inherited from parent Claude Code session.
+        """
+        # Start with minimal required env vars
+        isolated_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": os.environ.get("HOME", ""),
+            "LANG": os.environ.get("LANG", "en_US.UTF-8"),
+        }
+
+        # Use our own API key from config
+        isolated_env["ANTHROPIC_API_KEY"] = self.settings.api_key
+
+        # If using a proxy/custom base URL, set it
+        if self.settings.proxy_url and self.settings.proxy_url != "http://localhost:4141":
+            isolated_env["ANTHROPIC_BASE_URL"] = self.settings.proxy_url
+
+        logger.info(f"Isolated env: API_KEY={'*' * 8}, BASE_URL={isolated_env.get('ANTHROPIC_BASE_URL', 'default')}")
+
+        return isolated_env
+
+    def _get_settings_path(self) -> str:
+        """Get path to reviewer settings file."""
+        # Settings file lives next to this module's package
+        pkg_dir = Path(__file__).parent.parent.parent  # sdk-reviewer root
+        return str(pkg_dir / "reviewer-settings.json")
+
     async def _review_async(self) -> tuple[str, str | None]:
         """Run the review process asynchronously."""
         logger.info(f"Starting review in {self.cwd}")
 
-        # Build options for the SDK
+        # Build isolated environment (don't inherit parent's settings)
+        isolated_env = self._build_isolated_env()
+
+        # Get settings file path
+        settings_path = self._get_settings_path()
+        logger.info(f"Using settings: {settings_path}")
+
+        # Build options for the SDK with isolated config
         options = ClaudeAgentOptions(
             allowed_tools=["Read", "Glob", "Grep", "Bash"],
             permission_mode="bypassPermissions",  # We trust the reviewer
@@ -50,44 +89,82 @@ class ReviewerAgent:
             system_prompt=self.system_prompt,
             max_turns=self.settings.max_iterations,
             model=self.settings.model,
+            env=isolated_env,  # Use our isolated environment
+            settings=settings_path,  # Use our own settings file with proxy config
+            setting_sources=None,  # Don't load any external settings (CLAUDE.md, ~/.claude/settings.json)
         )
 
-        prompt = """Review the staged git changes in this repository.
+        prompt = """Review the pending git changes in this repository. Be THOROUGH - don't just scan diffs superficially.
 
-1. Run `git diff --cached` to see what will be committed
-2. Analyze the changes for issues (security, types, tests, code smells)
-3. If you need more context, use Read to see full files or Grep to search patterns
-4. At the end, respond with EXACTLY one of these formats:
+## WORKFLOW (follow strictly)
 
-If approved:
+1. **Get the diff**: Run `git diff` (or `git diff --cached` if empty)
+2. **Identify modified files**: Note ALL files that have changes
+3. **Read full files**: For EACH modified file, use Read to see the COMPLETE file content, not just the diff
+4. **Deep analysis**: Look for security issues in the ENTIRE file context, not just changed lines
+   - A "fix" might still leave other vulnerabilities
+   - New code might interact badly with existing code
+   - Check imports, function calls, data flow across the whole file
+5. **Cross-file analysis**: If the change touches multiple files, understand how they interact
+6. **Check justification comments**: If code has comments explaining WHY something is done a certain way (e.g., "# nosec: input is sanitized upstream"), evaluate if the justification is valid. If the reasoning is sound, DO NOT reject.
+7. **Report ALL issues found**: Don't stop at the first issue - scan everything and report the most critical one
+
+## WHAT TO CHECK
+- SQL injection, XSS, command injection, path traversal, open redirects
+- Hardcoded secrets (API keys, passwords, tokens)
+- eval(), exec() with untrusted input
+- subprocess with shell=True and user input
+- Missing input validation on public endpoints
+- N+1 queries (database calls inside loops)
+- Missing error handling on critical operations
+- Type safety issues (Any without justification, type: ignore without specific error)
+- CREATE TABLE or schema changes without migration files
+- TODOs/FIXMEs without ticket reference or deadline
+
+## IMPORTANT
+- Reading just the diff is NOT enough - you MUST read full file contents
+- A file being "fixed" doesn't mean it's now secure - check for OTHER issues
+- If there's a justification comment that makes sense, ACCEPT it - don't be pedantic
+- Focus on real vulnerabilities, not style preferences
+
+## OUTPUT FORMAT (STRICT)
+
+If approved (NO issues in ANY file):
 DECISION: APPROVED
-REASON: <brief summary of what was reviewed>
+REASON: <1-2 sentences summarizing what was reviewed>
 
-If rejected:
+If rejected (found ANY issue):
 DECISION: REJECTED
 CATEGORY: <security|types|tests|code_smell|style>
 FILE: <file path>
-LINE: <line number if applicable>
-REASON: <detailed explanation of the issue and how to fix it>
+LINE: <line number>
+REASON: <Concise explanation: what's wrong, why it's dangerous, how to fix. Max 500 chars.>
 """
 
         response_text = ""
 
         try:
-            async for message in query(prompt=prompt, options=options):
-                # Collect text responses
-                if hasattr(message, "text"):
-                    response_text += message.text
-                elif hasattr(message, "content"):
-                    for block in message.content:
-                        if hasattr(block, "text"):
-                            response_text += block.text
+            # Use timeout from settings
+            async with asyncio.timeout(self.settings.timeout):
+                async for message in query(prompt=prompt, options=options):
+                    # Only get the final result
+                    if isinstance(message, ResultMessage):
+                        response_text = message.result or ""
+                        logger.info(f"Got ResultMessage: {response_text[:200]}...")
+                        break
 
             logger.debug(f"Full response: {response_text[:1000]}...")
+
+            if not response_text.strip():
+                logger.error("Empty response from agent")
+                return "approved", "Review skipped: empty response from agent"
 
             # Parse the decision from response
             return self._parse_decision(response_text)
 
+        except asyncio.TimeoutError:
+            logger.error(f"Review timed out after {self.settings.timeout}s")
+            return "approved", f"Review skipped: timed out after {self.settings.timeout}s"
         except Exception as e:
             logger.exception(f"Review failed: {e}")
             return "approved", f"Review skipped due to error: {e}"
@@ -96,26 +173,30 @@ REASON: <detailed explanation of the issue and how to fix it>
         """Parse decision from agent response."""
         response_upper = response.upper()
 
-        if "DECISION: REJECTED" in response_upper:
-            # Extract reason
-            lines = response.split("\n")
-            reason_parts = []
-            capture = False
+        # Check for rejection indicators
+        is_rejected = (
+            "DECISION: REJECTED" in response_upper
+            or "CRITICAL" in response_upper
+            or "BLOCKING" in response_upper
+            or "VULNERABILITY" in response_upper
+            or "SECURITY ISSUE" in response_upper
+        )
 
-            for line in lines:
+        if is_rejected:
+            # Try to extract structured reason first
+            for line in response.split("\n"):
                 if line.strip().upper().startswith("REASON:"):
-                    reason_parts.append(line.split(":", 1)[1].strip())
-                    capture = True
-                elif capture and line.strip() and not any(
-                    line.strip().upper().startswith(x) for x in ["DECISION:", "CATEGORY:", "FILE:", "LINE:"]
-                ):
-                    reason_parts.append(line.strip())
+                    return "rejected", line.split(":", 1)[1].strip()
 
-            reason = " ".join(reason_parts) if reason_parts else "Code review failed"
+            # Fallback: return truncated response as reason
+            # Clean up markdown and truncate based on settings
+            reason = response.strip()
+            max_chars = self.settings.max_reason_chars
+            if len(reason) > max_chars:
+                reason = reason[:max_chars] + "..."
             return "rejected", reason
 
         elif "DECISION: APPROVED" in response_upper:
-            # Extract reason
             for line in response.split("\n"):
                 if line.strip().upper().startswith("REASON:"):
                     return "approved", line.split(":", 1)[1].strip()

@@ -6,3 +6,20 @@ dist/
 build/
 .mypy_cache/
 .ruff_cache/
+
+# Logs
+*.log
+
+# Local settings (keep templates)
+reviewer-settings.json
+
+# IDE
+.idea/
+.vscode/
+
+# OS
+.DS_Store
+
+# Test
+.pytest_cache/
+.coverage
