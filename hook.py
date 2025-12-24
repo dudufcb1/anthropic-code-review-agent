@@ -13,8 +13,7 @@ from pathlib import Path
 
 warnings.filterwarnings("ignore", message=".*Event loop is closed.*")
 
-from sdk_reviewer.agent_light import LightReviewerAgent, format_review_result
-from sdk_reviewer.agent import load_claude_md
+from sdk_reviewer.agent_light import LightReviewerAgent, format_review_result, load_claude_md
 from sdk_reviewer.config import Settings
 
 # Logging - solo a archivo, nivel INFO por defecto
@@ -71,6 +70,9 @@ def main() -> int:
     settings = Settings.from_file(settings_path)
 
     sdk_reviewer_dir = Path(__file__).parent
+    # Intentional: load CLAUDE.md from SDK package, not from user's project.
+    # The SDK contains our review rules and best practices - we enforce those,
+    # not project-specific preferences.
     claude_md = load_claude_md(str(sdk_reviewer_dir))
 
     try:

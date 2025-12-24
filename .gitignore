@@ -12,6 +12,8 @@ build/
 
 # Local settings (keep templates)
 reviewer-settings.json
+reviewer-settings-commit.json
+reviewer-settings-merge.json
 
 # IDE
 .idea/
@@ -23,3 +25,4 @@ reviewer-settings.json
 # Test
 .pytest_cache/
 .coverage
+.codebase/

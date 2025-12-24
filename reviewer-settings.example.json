@@ -1,0 +1,12 @@
+{
+  "_comment": "Copy to reviewer-settings-commit.json and reviewer-settings-merge.json with your values",
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://api.anthropic.com",
+    "ANTHROPIC_AUTH_TOKEN": "<your-token-here>",
+    "API_TIMEOUT_MS": "480000",
+    "ANTHROPIC_MODEL": "claude-sonnet-4-20250514"
+  },
+  "timeout": 480,
+  "max_iterations": 100,
+  "max_reason_chars": 3000
+}

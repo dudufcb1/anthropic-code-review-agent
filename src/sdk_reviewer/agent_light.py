@@ -17,6 +17,28 @@ logger = logging.getLogger(__name__)
 DEBUG = os.environ.get("SDK_REVIEWER_DEBUG", "0") == "1"
 
 
+def load_claude_md(cwd: str) -> str | None:
+    """Load CLAUDE.md from project directory if it exists."""
+    cwd_path = Path(cwd)
+
+    locations = [
+        cwd_path / "CLAUDE.md",
+        cwd_path / ".claude" / "CLAUDE.md",
+        cwd_path / "claude.md",
+    ]
+
+    for loc in locations:
+        if loc.exists():
+            try:
+                content = loc.read_text()
+                logger.info(f"Loaded CLAUDE.md from {loc}")
+                return content
+            except Exception as e:
+                logger.warning(f"Failed to read {loc}: {e}")
+
+    return None
+
+
 class LightReviewerAgent:
     """Code reviewer ligero usando Anthropic SDK directo."""
 
@@ -132,8 +154,17 @@ NO hagas submit hasta haber revisado todos los archivos.
                         tool_name = block.name
                         tool_input = block.input
 
-                        # Siempre loguear que tool se usa (sin el input completo por brevedad)
-                        logger.info(f"Tool: {tool_name}")
+                        # Loguear tool con contexto relevante
+                        tool_context = ""
+                        if tool_name == "read_file" and tool_input.get("path"):
+                            tool_context = f" -> {tool_input['path']}"
+                        elif tool_name == "grep" and tool_input.get("pattern"):
+                            tool_context = f" -> '{tool_input['pattern']}'"
+                        elif tool_name == "glob" and tool_input.get("pattern"):
+                            tool_context = f" -> '{tool_input['pattern']}'"
+                        elif tool_name == "git_diff" and tool_input.get("file"):
+                            tool_context = f" -> {tool_input['file']}"
+                        logger.info(f"Tool: {tool_name}{tool_context}")
                         if DEBUG:
                             logger.debug(f"[TOOL] {tool_name}({tool_input})")
 

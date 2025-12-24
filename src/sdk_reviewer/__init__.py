@@ -1,6 +1,6 @@
-"""SDK Reviewer - Code review agent using Claude Agent SDK."""
+"""SDK Reviewer - Code review agent."""
 
-from .agent import ReviewerAgent, load_claude_md
+from .agent_light import LightReviewerAgent, load_claude_md
 from .config import Settings
 
-__all__ = ["ReviewerAgent", "Settings", "load_claude_md"]
+__all__ = ["LightReviewerAgent", "Settings", "load_claude_md"]
