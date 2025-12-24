@@ -118,8 +118,11 @@ NO hagas submit hasta haber revisado todos los archivos.
             if response.stop_reason == "end_turn":
                 if self.executor.review_result:
                     result = self.executor.review_result
+                    logger.info(f"Decision: {result['decision'].upper()} (explicit submit_review)")
                     return result["decision"], result
-                return "approved", {"summary": "Review completed (no explicit decision)"}
+                # El modelo termino sin llamar submit_review - esto NO deberia pasar
+                logger.warning("Model ended without calling submit_review - NO EXPLICIT VERDICT")
+                return "rejected", {"error": "Review incomplete: model did not call submit_review"}
 
             if response.stop_reason == "tool_use":
                 tool_results = []
@@ -129,6 +132,8 @@ NO hagas submit hasta haber revisado todos los archivos.
                         tool_name = block.name
                         tool_input = block.input
 
+                        # Siempre loguear que tool se usa (sin el input completo por brevedad)
+                        logger.info(f"Tool: {tool_name}")
                         if DEBUG:
                             logger.debug(f"[TOOL] {tool_name}({tool_input})")
 
