@@ -135,6 +135,57 @@ class TestGrep:
 
         assert "def hello():" in result or "def util():" in result
 
+    def test_grep_blocks_absolute_path(self, executor):
+        """Bloquea grep con path absoluto."""
+        result = executor.execute("grep", {
+            "pattern": "root",
+            "path": "/etc/passwd"
+        })
+
+        assert "Error" in result
+        assert "absoluta" in result.lower()
+
+    def test_grep_blocks_path_traversal(self, executor):
+        """Bloquea grep con path traversal."""
+        result = executor.execute("grep", {
+            "pattern": "test",
+            "path": "../../../etc"
+        })
+
+        assert "Error" in result
+        assert "repositorio" in result.lower()
+
+
+class TestGlobSecurity:
+    """Tests de seguridad para glob."""
+
+    def test_glob_blocks_absolute_pattern(self, executor):
+        """Bloquea patrones que empiezan con /."""
+        result = executor.execute("glob", {"pattern": "/etc/*.conf"})
+
+        assert "Error" in result
+        assert "no permitido" in result.lower()
+
+    def test_glob_blocks_parent_traversal(self, executor):
+        """Bloquea patrones que empiezan con ..."""
+        result = executor.execute("glob", {"pattern": "../*.py"})
+
+        assert "Error" in result
+        assert "no permitido" in result.lower()
+
+    def test_glob_blocks_embedded_parent_traversal(self, executor):
+        """Bloquea patrones con .. embebido."""
+        result = executor.execute("glob", {"pattern": "some/../../etc/*.py"})
+
+        assert "Error" in result
+        assert ".." in result
+
+    def test_glob_blocks_hidden_traversal(self, executor):
+        """Bloquea patrones como ./../"""
+        result = executor.execute("glob", {"pattern": "./../*.py"})
+
+        assert "Error" in result
+
 
 class TestReadFile:
     """Tests para la tool read_file."""
@@ -299,12 +350,170 @@ class TestRunCommand:
         assert "Error" in result
         assert "no permitido" in result.lower()
 
+    def test_blocked_git_push_with_options(self, executor):
+        """Bloquea git push incluso con opciones antes del subcomando."""
+        result = executor.execute("run_command", {"command": "git -c core.sshCommand=evil push"})
+
+        assert "Error" in result
+        assert "push" in result.lower()
+        assert "no permitido" in result.lower()
+
+    def test_blocked_git_reset_with_path(self, executor):
+        """Bloquea git reset con -C path antes."""
+        result = executor.execute("run_command", {"command": "git -C /tmp reset --hard"})
+
+        assert "Error" in result
+        assert "no permitido" in result.lower()
+
     def test_blocked_git_reset(self, executor):
         """Bloquea git reset."""
         result = executor.execute("run_command", {"command": "git reset --hard"})
 
         assert "Error" in result
         assert "no permitido" in result.lower()
+
+    def test_blocked_cat_etc_passwd(self, executor):
+        """Bloquea cat de archivos fuera del repo."""
+        result = executor.execute("run_command", {"command": "cat /etc/passwd"})
+
+        assert "Error" in result
+        assert "absoluta" in result.lower() or "no permitid" in result.lower()
+
+    def test_blocked_cat_path_traversal(self, executor):
+        """Bloquea cat con path traversal."""
+        result = executor.execute("run_command", {"command": "cat ../../../etc/passwd"})
+
+        assert "Error" in result
+        assert "repositorio" in result.lower() or "no permitid" in result.lower()
+
+    def test_blocked_head_absolute_path(self, executor):
+        """Bloquea head de archivos con path absoluto."""
+        result = executor.execute("run_command", {"command": "head /etc/shadow"})
+
+        assert "Error" in result
+
+    def test_allowed_cat_local_file(self, executor, temp_repo):
+        """Permite cat de archivo dentro del repo."""
+        result = executor.execute("run_command", {"command": "cat README.md"})
+
+        # Deberia funcionar (archivo existe en temp_repo)
+        assert "Error: Rutas absolutas" not in result
+        assert "Error: Acceso fuera" not in result
+
+    def test_blocked_awk_absolute_path(self, executor):
+        """Bloquea awk con path absoluto."""
+        result = executor.execute("run_command", {"command": "awk '{print}' /etc/passwd"})
+
+        assert "Error" in result
+
+    def test_blocked_sort_absolute_path(self, executor):
+        """Bloquea sort con path absoluto."""
+        result = executor.execute("run_command", {"command": "sort /etc/passwd"})
+
+        assert "Error" in result
+
+    def test_blocked_diff_absolute_path(self, executor):
+        """Bloquea diff con path absoluto."""
+        result = executor.execute("run_command", {"command": "diff /etc/passwd /etc/shadow"})
+
+        assert "Error" in result
+
+    def test_blocked_find_absolute_path(self, executor):
+        """Bloquea find con path absoluto."""
+        result = executor.execute("run_command", {"command": "find /etc -name passwd"})
+
+        assert "Error" in result
+
+    def test_blocked_find_exec(self, executor):
+        """Bloquea find con -exec (ejecuta comandos)."""
+        result = executor.execute("run_command", {"command": "find . -exec rm {} +"})
+
+        assert "Error" in result
+
+    def test_blocked_wc_absolute_path(self, executor):
+        """Bloquea wc con path absoluto."""
+        result = executor.execute("run_command", {"command": "wc /etc/passwd"})
+
+        assert "Error" in result
+
+    def test_blocked_tree_absolute_path(self, executor):
+        """Bloquea tree con path absoluto."""
+        result = executor.execute("run_command", {"command": "tree /etc"})
+
+        assert "Error" in result
+
+    def test_blocked_ls_option_with_absolute_path(self, executor):
+        """Bloquea ls -d con path absoluto."""
+        result = executor.execute("run_command", {"command": "ls -d /etc"})
+
+        assert "Error" in result
+
+    def test_allowed_ls_option_with_local_path(self, executor, temp_repo):
+        """Permite ls -d con path local."""
+        result = executor.execute("run_command", {"command": "ls -la src"})
+
+        # Deberia funcionar
+        assert "Error: Rutas absolutas" not in result
+        assert "Error: Acceso fuera" not in result
+
+    def test_blocked_option_equals_absolute_path(self, executor):
+        """Bloquea --file=/etc/passwd."""
+        result = executor.execute("run_command", {"command": "cat --file=/etc/passwd"})
+
+        assert "Error" in result
+
+    def test_blocked_option_equals_traversal(self, executor):
+        """Bloquea --file=../../etc/passwd."""
+        result = executor.execute("run_command", {"command": "grep test --file=../../etc/passwd"})
+
+        assert "Error" in result
+        assert "repositorio" in result.lower()
+
+    def test_blocked_option_arg_traversal(self, executor):
+        """Bloquea -f ../../etc/passwd."""
+        result = executor.execute("run_command", {"command": "cat -f ../../etc/passwd"})
+
+        assert "Error" in result
+
+    def test_allowed_awk_with_braces(self, executor, temp_repo):
+        """Permite awk con {} en el programa (no es shell injection)."""
+        result = executor.execute("run_command", {"command": "awk '{print $1}' README.md"})
+
+        # {} son legitimos en awk, no deberian bloquearse
+        assert "Caracteres de shell" not in result
+
+    def test_allowed_grep_with_parens(self, executor, temp_repo):
+        """Permite grep con () en regex."""
+        result = executor.execute("run_command", {"command": "grep -E '(hello|world)' README.md"})
+
+        # () son legitimos en regex
+        assert "Caracteres de shell" not in result
+
+    def test_blocked_git_add(self, executor):
+        """Bloquea git add (modifica index)."""
+        result = executor.execute("run_command", {"command": "git add ."})
+
+        assert "Error" in result
+        assert "no permitido" in result.lower()
+
+    def test_blocked_git_commit(self, executor):
+        """Bloquea git commit (modifica historial)."""
+        result = executor.execute("run_command", {"command": "git commit -m 'test'"})
+
+        assert "Error" in result
+        assert "no permitido" in result.lower()
+
+    def test_blocked_git_branch(self, executor):
+        """Bloquea git branch (crea refs)."""
+        result = executor.execute("run_command", {"command": "git branch new-branch"})
+
+        assert "Error" in result
+
+    def test_blocked_git_tag(self, executor):
+        """Bloquea git tag (crea refs)."""
+        result = executor.execute("run_command", {"command": "git tag v1.0"})
+
+        assert "Error" in result
 
     def test_blocked_python_command(self, executor):
         """Bloquea python/pip."""
@@ -321,16 +530,17 @@ class TestRunCommand:
         assert "Error" in result
 
     def test_blocked_shell_injection_pipe(self, executor):
-        """Bloquea shell injection con |"""
-        result = executor.execute("run_command", {"command": "ls | cat"})
+        """Bloquea shell injection con || (OR)."""
+        result = executor.execute("run_command", {"command": "ls || rm -rf ."})
 
         assert "Error" in result
 
     def test_blocked_command_substitution(self, executor):
-        """Bloquea command substitution."""
+        """Bloquea command substitution $()."""
         result = executor.execute("run_command", {"command": "ls $(whoami)"})
 
         assert "Error" in result
+        assert "substitution" in result.lower() or "shell" in result.lower()
 
     def test_blocked_redirect(self, executor):
         """Bloquea redireccion."""
@@ -399,3 +609,66 @@ class TestUnknownTool:
 
         assert "Error" in result
         assert "desconocida" in result.lower()
+
+
+class TestInvalidArguments:
+    """Tests para argumentos invalidos."""
+
+    def test_invalid_argument_grep(self, executor):
+        """Retorna error educativo para argumento invalido en grep."""
+        result = executor.execute("grep", {
+            "pattern": "test",
+            "case_sensitive": False  # No existe en schema
+        })
+
+        assert "Error" in result
+        assert "case_sensitive" in result
+        assert "Argumentos validos" in result
+
+    def test_invalid_argument_read_file(self, executor):
+        """Retorna error educativo para argumento invalido en read_file."""
+        result = executor.execute("read_file", {
+            "path": "test.py",
+            "start_line": 1,  # No existe en schema
+            "end_line": 10
+        })
+
+        assert "Error" in result
+        assert "start_line" in result or "end_line" in result
+        assert "Argumentos validos" in result
+
+    def test_valid_arguments_pass(self, executor):
+        """Argumentos validos no generan error de validacion."""
+        result = executor.execute("grep", {
+            "pattern": "nonexistent_xyz",
+            "path": "."
+        })
+
+        # No debe ser error de validacion, puede ser "no encontrado"
+        assert "Argumentos no permitidos" not in result
+
+
+class TestToolAllowedArgsDerived:
+    """Tests para verificar que TOOL_ALLOWED_ARGS se deriva del schema."""
+
+    def test_allowed_args_matches_schema(self):
+        """TOOL_ALLOWED_ARGS debe coincidir con las properties del schema."""
+        from sdk_reviewer.tools import REVIEWER_TOOLS, TOOL_ALLOWED_ARGS
+
+        for tool in REVIEWER_TOOLS:
+            name = tool["name"]
+            schema = tool.get("input_schema", {})
+            expected_args = set(schema.get("properties", {}).keys())
+
+            assert name in TOOL_ALLOWED_ARGS, f"Tool {name} no esta en TOOL_ALLOWED_ARGS"
+            assert TOOL_ALLOWED_ARGS[name] == expected_args, (
+                f"Args para {name} no coinciden: "
+                f"schema={expected_args}, allowed={TOOL_ALLOWED_ARGS[name]}"
+            )
+
+    def test_all_tools_have_allowed_args(self):
+        """Todas las tools del schema deben estar en TOOL_ALLOWED_ARGS."""
+        from sdk_reviewer.tools import REVIEWER_TOOLS, TOOL_ALLOWED_ARGS
+
+        tool_names = {t["name"] for t in REVIEWER_TOOLS}
+        assert tool_names == set(TOOL_ALLOWED_ARGS.keys())

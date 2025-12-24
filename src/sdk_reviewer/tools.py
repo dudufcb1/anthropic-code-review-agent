@@ -175,6 +175,21 @@ REVIEWER_TOOLS = [
 
 # === EJECUTORES DE TOOLS ===
 
+def _build_allowed_args() -> dict[str, set[str]]:
+    """Deriva los argumentos permitidos automaticamente del schema de REVIEWER_TOOLS."""
+    allowed: dict[str, set[str]] = {}
+    for tool in REVIEWER_TOOLS:
+        name = tool["name"]
+        schema = tool.get("input_schema", {})
+        properties = schema.get("properties", {})
+        allowed[name] = set(properties.keys())
+    return allowed
+
+
+# Mapa de argumentos permitidos por tool (derivado automaticamente del schema)
+TOOL_ALLOWED_ARGS: dict[str, set[str]] = _build_allowed_args()
+
+
 class ToolExecutor:
     """Ejecutor de tools con contexto de directorio."""
 
@@ -182,8 +197,27 @@ class ToolExecutor:
         self.cwd = Path(cwd)
         self.review_result: dict[str, Any] | None = None
 
+    def _validate_inputs(self, name: str, inputs: dict[str, Any]) -> str | None:
+        """Valida que los inputs sean argumentos permitidos. Retorna error o None si ok."""
+        allowed = TOOL_ALLOWED_ARGS.get(name)
+        if allowed is None:
+            return None  # Tool desconocida, se manejara despues
+
+        invalid_args = set(inputs.keys()) - allowed
+        if invalid_args:
+            return (
+                f"Error: Argumentos no permitidos para '{name}': {sorted(invalid_args)}. "
+                f"Argumentos validos: {sorted(allowed) if allowed else '(ninguno)'}."
+            )
+        return None
+
     def execute(self, name: str, inputs: dict[str, Any]) -> str:
         """Ejecuta una tool por nombre."""
+        # Validar argumentos antes de ejecutar
+        validation_error = self._validate_inputs(name, inputs)
+        if validation_error:
+            return validation_error
+
         if name == "git_diff":
             return self._git_diff(**inputs)
         elif name == "git_staged_files":
@@ -321,16 +355,33 @@ class ToolExecutor:
     def _glob(self, pattern: str) -> str:
         """Lista archivos que matchean el patron glob."""
         try:
+            # Rechazar patrones peligrosos
+            if pattern.startswith("/"):
+                return f"Error: Patron no permitido (no puede empezar con /): {pattern}"
+            if ".." in pattern:
+                return f"Error: Patron no permitido (no puede contener ..): {pattern}"
+
             matches = list(self.cwd.glob(pattern))
 
             if not matches:
                 return f"No se encontraron archivos con patron: {pattern}"
 
-            # Filtrar directorios, solo archivos
-            files = [m for m in matches if m.is_file()]
+            # Filtrar: solo archivos Y dentro del repo
+            cwd_resolved = self.cwd.resolve()
+            files = []
+            for m in matches:
+                if not m.is_file():
+                    continue
+                try:
+                    resolved = m.resolve()
+                    if resolved.is_relative_to(cwd_resolved):
+                        files.append(m)
+                except (ValueError, OSError):
+                    # Skip archivos problematicos
+                    continue
 
             if not files:
-                return f"No se encontraron archivos (solo directorios) con patron: {pattern}"
+                return f"No se encontraron archivos validos con patron: {pattern}"
 
             # Limitar a 100 resultados
             result = [str(f.relative_to(self.cwd)) for f in files[:100]]
@@ -347,7 +398,13 @@ class ToolExecutor:
     def _grep(self, pattern: str, path: str = ".", glob: str | None = None) -> str:
         """Busca texto en archivos usando ripgrep."""
         try:
-            search_path = self.cwd / path if not Path(path).is_absolute() else Path(path)
+            # Validar path traversal
+            p = Path(path)
+            if p.is_absolute():
+                return f"Error: Rutas absolutas no permitidas en grep: {path}"
+            search_path = (self.cwd / path).resolve()
+            if not search_path.is_relative_to(self.cwd.resolve()):
+                return f"Error: Acceso fuera del repositorio no permitido: {path}"
 
             # Construir comando ripgrep
             cmd = ["rg", "-n", "--no-heading", pattern, str(search_path)]
@@ -385,7 +442,13 @@ class ToolExecutor:
     def _grep_fallback(self, pattern: str, path: str = ".", glob: str | None = None) -> str:
         """Fallback a grep tradicional si ripgrep no esta disponible."""
         try:
-            search_path = self.cwd / path if not Path(path).is_absolute() else Path(path)
+            # Path ya validado en _grep, pero validamos de nuevo por seguridad
+            p = Path(path)
+            if p.is_absolute():
+                return f"Error: Rutas absolutas no permitidas: {path}"
+            search_path = (self.cwd / path).resolve()
+            if not search_path.is_relative_to(self.cwd.resolve()):
+                return f"Error: Acceso fuera del repositorio no permitido: {path}"
 
             cmd = ["grep", "-rn", pattern, str(search_path)]
             if glob:
@@ -407,14 +470,134 @@ class ToolExecutor:
         except Exception as e:
             return f"Error en grep fallback: {e}"
 
-    # Whitelist de comandos permitidos (solo lectura)
+    # Comandos seguros que no leen archivos arbitrarios
     ALLOWED_COMMANDS = {
-        "git", "cat", "ls", "find", "head", "tail", "wc", "file", "stat",
-        "grep", "awk", "sort", "uniq", "diff", "tree", "pwd",
+        "git", "pwd",
     }
 
-    # Caracteres de shell peligrosos
-    SHELL_METACHARACTERS = {";", "|", "&", ">", "<", "$", "`", "(", ")", "{", "}", "\n", "\\"}
+    # Comandos que leen/acceden archivos - requieren validacion de path
+    FILE_READING_COMMANDS = {
+        "cat", "head", "tail", "file", "stat",  # Lectores directos
+        "grep", "awk", "sort", "uniq", "diff",  # Procesadores que toman archivos
+        "ls", "find", "wc", "tree",  # Exploradores de filesystem
+    }
+
+    # Caracteres que permiten ejecucion de comandos en shell
+    # Con shell=False estos son extra-seguros pero bloqueamos patrones peligrosos
+    SHELL_EXEC_CHARS = {
+        ";",   # Encadena comandos
+        ">",   # Redireccion output
+        "<",   # Redireccion input
+        "`",   # Command substitution
+        "\n",  # Newline (multiples comandos)
+    }
+
+    # Patrones de shell peligrosos
+    SHELL_EXEC_PATTERNS = [
+        "$(", "${",  # Command/variable substitution
+        "&&", "||",  # AND/OR (cuando aparecen literalmente)
+    ]
+
+    # Git subcommands destructivos o que modifican el repo
+    GIT_DESTRUCTIVE = {
+        # Push/sync remoto
+        "push", "pull", "fetch", "clone",
+        # Modifican historial/index
+        "add", "commit", "reset", "rebase", "merge", "cherry-pick", "revert",
+        # Modifican working tree
+        "checkout", "switch", "restore", "clean", "stash",
+        # Modifican refs
+        "branch", "tag",
+        # Otros peligrosos
+        "init", "rm", "mv", "apply", "am",
+    }
+
+    def _get_git_subcommand(self, parts: list[str]) -> str | None:
+        """Encuentra el subcomando de git (primer token que no es opcion)."""
+        # Opciones de git que toman un argumento siguiente
+        git_opts_with_arg = {"-c", "-C", "--git-dir", "--work-tree", "--namespace"}
+
+        i = 1
+        while i < len(parts):
+            part = parts[i]
+            if part.startswith("-"):
+                # Opciones que toman argumento (ej: -c valor, -C path)
+                if part in git_opts_with_arg and i + 1 < len(parts):
+                    i += 2
+                else:
+                    i += 1
+            else:
+                # Primer no-opcion es el subcomando
+                return part
+        return None
+
+    # Opciones peligrosas que no deben permitirse
+    DANGEROUS_OPTIONS = {
+        "-exec", "-execdir", "-ok", "-okdir",  # find: ejecutan comandos
+        "--output", "--write",  # escriben archivos (sin -o/-w para evitar falsos positivos)
+    }
+
+    # Opciones que toman un argumento path (necesitan validacion del argumento)
+    OPTIONS_WITH_PATH_ARG = {
+        "-C", "-f", "--file", "-d", "--directory",
+        "--work-tree", "--git-dir", "-I", "--include",
+    }
+
+    def _validate_path(self, path_str: str) -> str | None:
+        """Valida un path individual. Retorna error o None si ok."""
+        p = Path(path_str)
+        if p.is_absolute():
+            return f"Error: Rutas absolutas no permitidas: {path_str}"
+        resolved = (self.cwd / p).resolve()
+        if not resolved.is_relative_to(self.cwd.resolve()):
+            return f"Error: Acceso fuera del repositorio no permitido: {path_str}"
+        return None
+
+    def _validate_file_paths(self, parts: list[str]) -> str | None:
+        """Valida que los paths de archivos esten dentro del repo. Retorna error o None."""
+        i = 1
+        while i < len(parts):
+            part = parts[i]
+
+            # Bloquear opciones peligrosas
+            opt_name = part.split("=")[0] if "=" in part else part
+            if opt_name in self.DANGEROUS_OPTIONS:
+                return f"Error: Opcion no permitida: {part}"
+
+            # Opciones con = (ej: --file=../../etc/passwd)
+            if part.startswith("-") and "=" in part:
+                opt, val = part.split("=", 1)
+                if val and not val.startswith("-"):
+                    error = self._validate_path(val)
+                    if error:
+                        return error
+                i += 1
+                continue
+
+            # Opciones que toman argumento path: validar el argumento
+            if part in self.OPTIONS_WITH_PATH_ARG:
+                if i + 1 < len(parts):
+                    next_arg = parts[i + 1]
+                    if not next_arg.startswith("-"):
+                        error = self._validate_path(next_arg)
+                        if error:
+                            return error
+                i += 2
+                continue
+
+            # Saltar otras opciones
+            if part.startswith("-"):
+                i += 1
+                continue
+
+            # Validar paths normales
+            error = self._validate_path(part)
+            if error:
+                return error
+
+            i += 1
+
+        return None
 
     def _run_command(self, command: str) -> str:
         """Ejecuta un comando de shell capado (solo lectura)."""
@@ -430,19 +613,27 @@ class ToolExecutor:
         except ValueError as e:
             return f"Error parseando comando: {e}"
 
-        if base_cmd not in self.ALLOWED_COMMANDS:
+        if base_cmd not in self.ALLOWED_COMMANDS and base_cmd not in self.FILE_READING_COMMANDS:
             return f"Error: Comando '{base_cmd}' no permitido"
 
-        # Bloquear metacaracteres de shell en cualquier argumento
+        # Bloquear caracteres y patrones de shell peligrosos
         for part in parts:
-            if any(c in part for c in self.SHELL_METACHARACTERS):
+            if any(c in part for c in self.SHELL_EXEC_CHARS):
                 return "Error: Caracteres de shell no permitidos"
+            if any(p in part for p in self.SHELL_EXEC_PATTERNS):
+                return "Error: Patron de shell no permitido (command substitution)"
 
-        # Bloquear git destructivo
+        # Comandos que leen archivos requieren validacion de paths
+        if base_cmd in self.FILE_READING_COMMANDS:
+            path_error = self._validate_file_paths(parts)
+            if path_error:
+                return path_error
+
+        # Bloquear git destructivo (buscar subcomando correctamente)
         if base_cmd == "git":
-            destructive = ["push", "reset", "checkout", "clean", "stash", "rebase", "merge", "pull", "fetch", "clone", "init", "rm", "mv"]
-            if len(parts) > 1 and parts[1] in destructive:
-                return f"Error: 'git {parts[1]}' no permitido (solo lectura)"
+            subcommand = self._get_git_subcommand(parts)
+            if subcommand in self.GIT_DESTRUCTIVE:
+                return f"Error: 'git {subcommand}' no permitido (solo lectura)"
 
         try:
             result = subprocess.run(
