@@ -13,7 +13,8 @@ from .tools import REVIEWER_TOOLS, ToolExecutor
 
 logger = logging.getLogger(__name__)
 
-# Flag para logs detallados (activar con DEBUG=1 en env)
+# Debug logging flag - personal use tooling, not production.
+# Intentional: we log tool outputs for debugging our own workflows.
 DEBUG = os.environ.get("SDK_REVIEWER_DEBUG", "0") == "1"
 
 
@@ -59,44 +60,61 @@ class LightReviewerAgent:
 
         reviewer_instructions = """
 
-## TU ROL
+## YOUR ROLE
 
-Eres un code reviewer automatizado. Detecta problemas de seguridad, tipos y calidad.
+You are a senior developer performing code review. You READ and UNDERSTAND code,
+not just pattern-match. You analyze the files involved in a diff, understand their
+logic, and check how they relate to the rest of the codebase.
 
 ## WORKFLOW
 
-1. Usa `git_staged_files` para ver archivos con cambios
-2. Usa `git_diff` para ver los cambios (tiene fallback automatico si no hay staged)
-3. Para CADA archivo modificado, usa `read_file` para ver contexto completo
-4. Analiza TODO el codigo buscando vulnerabilidades y code smells
-5. Acumula TODOS los issues encontrados
-6. Solo al final, usa `submit_review` con la lista completa
+You already have the diff and staged files in the initial context. Now:
 
-## CONTEXTO Y COMENTARIOS
+1. For EACH modified file, use `read_file` to see full context
+2. Analyze the code by READING it like a senior dev, understand the logic
+3. Use grep/glob to understand relationships with other files if needed
+4. Accumulate ALL issues found
+5. Only at the end, use `submit_review` with the complete list
 
-Lee los comentarios del codigo para entender el contexto de las decisiones.
-Si un patron normalmente problematico tiene un comentario explicando por que es
-aceptable en ese caso, considera esa justificacion antes de rechazar.
+## HOW TO REVIEW
 
-## QUE REVISAR
+You are NOT a pattern matcher. You are a senior developer who:
+
+- Reads and understands the code logic
+- Checks how changes affect related code
+- Detects subtle bugs that no regex would catch
+- Understands the intent behind the code
+- Considers edge cases and error handling
+
+Use grep only to find usages in other files, NOT as your primary review method.
+
+## CONTEXT AND COMMENTS
+
+Read code comments to understand the context behind decisions.
+If a normally problematic pattern has a comment explaining why it's
+acceptable in that case, consider that justification before rejecting.
+
+## WHAT TO REVIEW
 
 - SQL injection, XSS, command injection, path traversal
 - Hardcoded secrets (API keys, passwords, tokens)
-- eval(), exec() con input no confiable
-- subprocess con shell=True y user input
+- eval(), exec() with untrusted input
+- subprocess with shell=True and user input
 - Type safety issues
+- Code smells: overly long functions, duplicated logic, poor error handling
+- Logic bugs, off-by-one errors, unhandled edge cases
 
-## REGLAS
+## RULES
 
-- Revisa TODOS los archivos antes de hacer submit
-- Acumula TODOS los issues en una lista
-- UN problema de seguridad → REJECTED
-- Todo bien → APPROVED
+- Review ALL files before submitting
+- Accumulate ALL issues in a list
+- ONE security problem → REJECTED
+- All good → APPROVED
 
-## FINALIZACION
+## FINALIZATION
 
-SIEMPRE termina con `submit_review` incluyendo TODOS los issues encontrados.
-NO hagas submit hasta haber revisado todos los archivos.
+ALWAYS end with `submit_review` including ALL issues found.
+DO NOT submit until you have reviewed all files.
 """
         return base + reviewer_instructions
 
@@ -109,8 +127,27 @@ NO hagas submit hasta haber revisado todos los archivos.
             base_url=self.settings.proxy_url,
         )
 
+        # Pre-fetch context: staged files and diff
+        # Intentional: we send diff to the model - that's the whole point of a code reviewer.
+        # This is personal-use tooling, not a production service.
+        staged_files = self.executor.execute("git_staged_files", {})
+        diff = self.executor.execute("git_diff", {"staged_only": True})
+
+        initial_context = f"""Review the staged changes in this git repository.
+
+## STAGED FILES:
+{staged_files}
+
+## DIFF:
+{diff}
+
+---
+Use `read_file` to see the full context of each modified file.
+Analyze the code for vulnerabilities, code smells, and type issues.
+When done, call `submit_review` with your decision."""
+
         messages: list[dict[str, Any]] = [
-            {"role": "user", "content": "Revisa los cambios staged en este repositorio git."}
+            {"role": "user", "content": initial_context}
         ]
 
         max_iterations = self.settings.max_iterations

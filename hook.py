@@ -87,7 +87,9 @@ def main() -> int:
             formatted = format_review_result(decision, details)
             issues = details.get("issues", []) if details else []
             issue_summary = f"{len(issues)} issue(s)" if issues else "No details"
-            print(json.dumps({"error": f"Code review failed:\n{formatted}"}), file=sys.stderr)
+            # Reminder for Claude Code to double-check staging before retry
+            reminder = "\n\n---\nBefore retrying: run `git status` and `git diff --cached` to verify all fixes are properly staged."
+            print(json.dumps({"error": f"Code review failed:\n{formatted}{reminder}"}), file=sys.stderr)
             logger.info(f"REJECTED: {issue_summary}")
             return 2
 
